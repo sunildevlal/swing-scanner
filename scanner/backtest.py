@@ -1,19 +1,30 @@
-"""Backtest of the 'Weekly shares selection' indicator on Nifty 500 (weekly candles).
-Every signal is counted as a buy of a fixed rupee amount. Usage:
-  python scanner/backtest.py --years 2 --amount 100000 --cost 0
-Writes backtest_out/ (trades.csv, monthly.csv, summary.txt, report.html)."""
+"""Backtest of the 'Weekly shares selection' indicator on Nifty 500 (weekly candles), reported separately for
+Nifty 50, Nifty 100, Nifty 200 and Nifty 500, with a comparison table. Every signal = a buy of a fixed rupee amount.
+Usage: python scanner/backtest.py --years 2 --amount 100000 --cost 0
+Writes backtest_out/ (comparison.csv, trades.csv, portfolio_timeline.csv, monthly.csv, summary.txt, report.html)."""
 import argparse, io, os
 import numpy as np, pandas as pd, requests
 
-URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
+BASE = "https://nsearchives.nseindia.com/content/indices/"
+FILES = {"Nifty 50": "ind_nifty50list.csv", "Nifty 100": "ind_nifty100list.csv", "Nifty 200": "ind_nifty200list.csv", "Nifty 500": "ind_nifty500list.csv"}
+
+
+def get_list(fn):
+    try:
+        df = pd.read_csv(io.StringIO(requests.get(BASE + fn, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).text)); df["Symbol"]
+    except Exception:  # NSE blocked: save the CSV in scanner/universe/ with the same file name
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "universe", fn)
+        if not os.path.exists(p): return None
+        df = pd.read_csv(p)
+    return df
 
 
 def universe():
-    try:
-        df = pd.read_csv(io.StringIO(requests.get(URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).text)); df["Symbol"]
-    except Exception:  # NSE blocked: save the CSV as scanner/universe/ind_nifty500list.csv
-        df = pd.read_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "universe", "ind_nifty500list.csv"))
-    return dict(zip(df["Symbol"], df["Company Name"]))
+    dfs = {k: get_list(f) for k, f in FILES.items()}
+    if dfs["Nifty 500"] is None: raise SystemExit("Could not get the Nifty 500 list from NSE")
+    for k, d in dfs.items():
+        if d is None: print("WARNING: no list for", k)
+    return dict(zip(dfs["Nifty 500"]["Symbol"], dfs["Nifty 500"]["Company Name"])), {k: set(d["Symbol"]) for k, d in dfs.items() if d is not None}
 
 
 def load(tickers, period):
@@ -52,8 +63,7 @@ def run_stock(w, start, a):
             continue
         hi = max(hi, cv[i]); trail = max(trail, hi - a.atrmult * atr[i])
         stops = {"20% initial stop": entry * (1 - a.sl / 100), "100 EMA": ema[i], "ATR trailing stop": trail}
-        active = max(stops.values())
-        if cv[i] < active:      # EXIT: weekly close below the active stop
+        if cv[i] < max(stops.values()):   # EXIT: weekly close below the active stop
             trades.append((idx[ei], entry, idx[i], cv[i], max(stops, key=stops.get))); inT = False
     if inT: trades.append((idx[ei], entry, idx[-1], cv[-1], "OPEN"))
     return trades
@@ -73,44 +83,111 @@ def backtest(data, names, a):
     return pd.DataFrame(rows).sort_values("entry_date").reset_index(drop=True) if rows else pd.DataFrame()
 
 
-def summarize(t, a):
-    cl, op = t[t.status == "CLOSED"], t[t.status == "OPEN"]
-    win, los = cl[cl.return_pct > 0], cl[cl.return_pct <= 0]
-    ev = sorted([(r.entry_date, -1) for r in t.itertuples()] + [(r.exit_date, 1) for r in t.itertuples() if r.status == "CLOSED"])
-    cur = mx = 0
-    for _, dlt in ev: cur -= dlt; mx = max(mx, cur)
+def timeline(t, a):
+    """Week by week: positions open and money invested (a position that exits that week still counts, the safe way to plan)."""
+    en, ex, cl = pd.to_datetime(t.entry_date), pd.to_datetime(t.exit_date), t.status == "CLOSED"
+    rows = []
+    for d in pd.date_range(en.min(), ex.max(), freq="W-FRI"):
+        n = int(((en <= d) & (ex >= d)).sum())
+        rows.append(dict(week=d.date(), open_positions=n, money_invested_inr=round(n * a.amount), realised_profit_inr=round(t.profit_inr[cl & (ex <= d)].sum())))
+    return pd.DataFrame(rows)
+
+
+def metrics(t, a):
+    if t.empty: return None
+    cl, op = t[t.status == "CLOSED"], t[t.status == "OPEN"]; win, los = cl[cl.return_pct > 0], cl[cl.return_pct <= 0]
+    tl = timeline(t, a); pk = tl.loc[tl.open_positions.idxmax()]; mx = int(pk.open_positions)
     pf = win.profit_inr.sum() / abs(los.profit_inr.sum()) if len(los) and los.profit_inr.sum() else float("nan")
-    L = [f"BACKTEST: last {a.years} years, Nifty 500 (today's list), weekly candles, Rs {a.amount:,.0f} per trade, round-trip cost {a.cost}%",
+    return dict(tl=tl, pk=pk, mx=mx, cl=cl, op=op, win=win, los=los, pf=pf, total=t.profit_inr.sum(), avg_open=tl.open_positions.mean())
+
+
+def summarize(t, a, label):
+    m = metrics(t, a)
+    if not m: return f"{label}: no trades"
+    cl, op, win, los, mx, pk, tl = m["cl"], m["op"], m["win"], m["los"], m["mx"], m["pk"], m["tl"]
+    L = [f"=== {label.upper()} === last {a.years} years, today's list, weekly candles, Rs {a.amount:,.0f} per trade, round-trip cost {a.cost}%",
+         f"MONEY NEEDED: at most {mx} positions were open at the same time (week of {pk.week}), so about Rs {mx * a.amount:,.0f} was invested at the peak. On average {m['avg_open']:.1f} positions (Rs {m['avg_open'] * a.amount:,.0f}) were open.",
+         f"TOTAL PROFIT/LOSS: closed Rs {cl.profit_inr.sum():,.0f} + open, not yet sold, Rs {op.profit_inr.sum():,.0f} = Rs {m['total']:,.0f}, which is {m['total'] / max(mx * a.amount, 1) * 100:.1f}% on the peak money invested",
          f"Signals (all trades): {len(t)}   Closed: {len(cl)}   Still open: {len(op)}",
          f"Closed trades: wins {len(win)}, losses {len(los)}, win rate {len(win) / max(len(cl), 1) * 100:.1f}%",
          f"Average win {win.return_pct.mean():.1f}%   Average loss {los.return_pct.mean():.1f}%   Best {cl.return_pct.max():.1f}%   Worst {cl.return_pct.min():.1f}%",
-         f"Average return per closed trade {cl.return_pct.mean():.2f}%   Average holding {cl.weeks_held.mean():.1f} weeks",
-         f"Closed profit: Rs {cl.profit_inr.sum():,.0f}   Profit factor {pf:.2f}",
-         f"Open trades, unrealised: Rs {op.profit_inr.sum():,.0f}   Total incl. open: Rs {t.profit_inr.sum():,.0f}",
-         f"Most positions open at once: {mx} (about Rs {mx * a.amount:,.0f} of capital if you took every signal)",
-         "Exit reasons: " + ", ".join(f"{k} {v}" for k, v in cl.exit_reason.value_counts().items()), "", "Top 10 winners:"]
+         f"Average return per closed trade {cl.return_pct.mean():.2f}%   Average holding {cl.weeks_held.mean():.1f} weeks   Profit factor {m['pf']:.2f}",
+         "Exit reasons: " + ", ".join(f"{k} {v}" for k, v in cl.exit_reason.value_counts().items()), "", "Top 10 winners (the shares that won):"]
     L += [f"  {r.symbol}  {r.return_pct:+.1f}%  Rs {r.profit_inr:,.0f}  ({r.entry_date} to {r.exit_date}, {r.status})" for r in t.nlargest(10, "return_pct").itertuples()]
-    L += ["", "Top 10 losers:"] + [f"  {r.symbol}  {r.return_pct:+.1f}%  Rs {r.profit_inr:,.0f}  ({r.entry_date} to {r.exit_date}, {r.status})" for r in t.nsmallest(10, "return_pct").itertuples()]
+    L += ["Top 5 losers:"] + [f"  {r.symbol}  {r.return_pct:+.1f}%  Rs {r.profit_inr:,.0f}  ({r.entry_date} to {r.exit_date}, {r.status})" for r in t.nsmallest(5, "return_pct").itertuples()]
     return "\n".join(L)
+
+
+def compare(groups, a):
+    rows = {}
+    for k, t in groups.items():
+        m = metrics(t, a)
+        if not m: continue
+        cl = m["cl"]
+        rows[k] = {"Signals": len(t), "Closed / still open": f"{len(cl)} / {len(m['op'])}", "Win rate %": f"{len(m['win']) / max(len(cl), 1) * 100:.1f}",
+                   "Average win %": f"{m['win'].return_pct.mean():.1f}", "Average loss %": f"{m['los'].return_pct.mean():.1f}", "Average return per trade %": f"{cl.return_pct.mean():.2f}",
+                   "Profit factor": f"{m['pf']:.2f}", "Average weeks held": f"{cl.weeks_held.mean():.1f}",
+                   "Closed profit Rs": f"{cl.profit_inr.sum():,.0f}", "Open (unrealised) Rs": f"{m['op'].profit_inr.sum():,.0f}", "TOTAL PROFIT/LOSS Rs": f"{m['total']:,.0f}",
+                   "Most positions at once": m["mx"], "MONEY NEEDED AT PEAK Rs": f"{m['mx'] * a.amount:,.0f}", "Average money invested Rs": f"{m['avg_open'] * a.amount:,.0f}",
+                   "Return on peak money %": f"{m['total'] / max(m['mx'] * a.amount, 1) * 100:.1f}"}
+    return pd.DataFrame(rows)
+
+
+def limited(g, a, m):
+    """Limited money: take signals in date order, but hold at most m positions at once. A signal is skipped when your money is fully used."""
+    taken, active = [], []
+    for r in g.sort_values(["entry_date", "symbol"]).itertuples():
+        active = [x for x in active if x.exit_date >= r.entry_date]
+        if len(active) < m: active.append(r); taken.append(r.Index)
+    return g.loc[taken]
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--years", type=float, default=2); p.add_argument("--amount", type=float, default=100000); p.add_argument("--cost", type=float, default=0.0)
+    p.add_argument("--positions", default="5,10,20,30", help="limited-money tests: maximum positions held at once")
     p.add_argument("--bb", type=int, default=50); p.add_argument("--mult", type=float, default=2.0); p.add_argument("--ema", type=int, default=100)
     p.add_argument("--atr", type=int, default=14); p.add_argument("--atrmult", type=float, default=1.8); p.add_argument("--sl", type=float, default=20.0)
-    a = p.parse_args(); names = universe()
+    a = p.parse_args(); names, sets = universe()
     data = load([s + ".NS" for s in names], f"{int(a.years) + 6}y")
     t = backtest(data, names, a)
     if t.empty: print("No trades found"); return
-    os.makedirs("backtest_out", exist_ok=True); txt = summarize(t, a); print(txt)
-    t.to_csv("backtest_out/trades.csv", index=False); open("backtest_out/summary.txt", "w", encoding="utf-8").write(txt)
-    cl = t[t.status == "CLOSED"].copy(); cl["month"] = pd.to_datetime(cl.exit_date).dt.to_period("M").astype(str)
-    m = cl.groupby("month").agg(trades=("symbol", "count"), wins=("return_pct", lambda s: int((s > 0).sum())), profit_inr=("profit_inr", "sum")).reset_index()
-    m["cumulative_inr"] = m.profit_inr.cumsum(); m.to_csv("backtest_out/monthly.csv", index=False)
+    groups = {k: t[t.symbol.isin(s)].reset_index(drop=True) for k, s in sets.items()}
+    for k, s in sets.items(): t["in_" + k.lower().replace(" ", "")] = t.symbol.isin(s)
+    os.makedirs("backtest_out", exist_ok=True)
+    res = {k: metrics(g, a) for k, g in groups.items() if not g.empty}
+    ret = lambda m: m["total"] / max(m["mx"] * a.amount, 1) * 100
+    kb = lambda f: max(res, key=lambda k: f(res[k]))
+    V = [f"Highest total profit: {kb(lambda m: m['total'])} (Rs {res[kb(lambda m: m['total'])]['total']:,.0f})",
+         f"Best return on the money invested: {kb(ret)} ({ret(res[kb(ret)]):.1f}% on the peak money)",
+         f"Best profit factor: {kb(lambda m: 0 if np.isnan(m['pf']) else m['pf'])} ({res[kb(lambda m: 0 if np.isnan(m['pf']) else m['pf'])]['pf']:.2f})",
+         f"Least money needed: {min(res, key=lambda k: res[k]['mx'])} (Rs {min(m['mx'] for m in res.values()) * a.amount:,.0f} at the peak)"]
+    lim = {}
+    for m_ in [int(x) for x in a.positions.split(",")]:
+        row = {}
+        for k, g in groups.items():
+            if g.empty: continue
+            x = limited(g, a, m_); tot = x.profit_inr.sum()
+            row[k] = f"Rs {tot:,.0f} ({tot / (m_ * a.amount) * 100:.1f}%), {len(x)} trades"
+        lim[f"Rs {m_ * a.amount:,.0f} ({m_} positions)"] = row
+    lim_df = pd.DataFrame(lim).T; cmp_ = compare(groups, a)
+    sep = {k: summarize(g, a, f"Result if you trade only {k}") for k, g in groups.items()}
+    txt = "\n".join(["=== QUICK ANSWER (this test period only, not a promise for the future) ===", *V, "",
+                     "=== IF YOU HAVE LESS MONEY: same rules, but you can hold only a fixed number of positions at once (profit, and % return on the money set aside) ===", lim_df.to_string(), "",
+                     "=== COMPARISON OF ALL FOUR (you take every signal) ===", cmp_.to_string(), "", *["\n\n".join(sep.values())]])
+    print(txt); open("backtest_out/summary.txt", "w", encoding="utf-8").write(txt)
+    cmp_.to_csv("backtest_out/comparison.csv"); lim_df.to_csv("backtest_out/limited_money.csv"); t.to_csv("backtest_out/trades_all.csv", index=False)
+    for k, g in groups.items(): g.to_csv("backtest_out/trades_" + k.lower().replace(" ", "") + ".csv", index=False)
+    tls = [timeline(g, a).set_index("week").add_suffix("_" + k.lower().replace(" ", "")) for k, g in groups.items() if not g.empty]
+    tl_all = pd.concat(tls, axis=1).fillna(0).reset_index(); tl_all.to_csv("backtest_out/portfolio_timeline.csv", index=False)
     html = ("<meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><style>body{font:14px system-ui;margin:16px}table{border-collapse:collapse}"
-            "td,th{border:1px solid #ccc;padding:4px 8px;text-align:right}pre{white-space:pre-wrap}</style><h2>Backtest report</h2><pre>" + txt + "</pre><h3>Monthly (by exit month)</h3>"
-            + m.to_html(index=False) + "<h3>All trades</h3>" + t.to_html(index=False))
+            "td,th{border:1px solid #ccc;padding:4px 8px;text-align:right}pre{white-space:pre-wrap}div{overflow-x:auto}</style><h2>Backtest report</h2><h3>Quick answer</h3><pre>" + "\n".join(V)
+            + "</pre><h3>If you have less money</h3><div>" + lim_df.to_html() + "</div><h3>Comparison of all four</h3><div>" + cmp_.to_html() + "</div>")
+    for k, g in groups.items():
+        if g.empty: continue
+        html += f"<hr><h2>Separate result: only {k}</h2><pre>{sep[k]}</pre><h4>Profit by exit month (Rs)</h4><div>" + \
+                g[g.status == 'CLOSED'].assign(month=lambda d: pd.to_datetime(d.exit_date).dt.to_period('M').astype(str)).groupby('month').profit_inr.sum().to_frame().T.to_html() + \
+                "</div><h4>Positions and money invested, week by week</h4><div>" + timeline(g, a).to_html(index=False) + "</div><h4>All trades</h4><div>" + g.to_html(index=False) + "</div>"
     open("backtest_out/report.html", "w", encoding="utf-8").write(html)
 
 
