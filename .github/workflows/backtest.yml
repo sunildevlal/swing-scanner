@@ -2,6 +2,15 @@ name: Backtest
 on:
   workflow_dispatch:
     inputs:
+      universe:
+        description: "Which shares"
+        type: choice
+        default: nifty500
+        options:
+          - nifty50
+          - nifty100
+          - nifty200
+          - nifty500
       years:
         description: "Years to test"
         default: "2"
@@ -22,7 +31,7 @@ jobs:
           cache: pip
           cache-dependency-path: scanner/requirements.txt
       - run: pip install -r scanner/requirements.txt
-      - run: python scanner/backtest.py --years ${{ inputs.years }} --amount ${{ inputs.amount }} --cost ${{ inputs.cost }}
+      - run: python scanner/backtest.py --universe ${{ inputs.universe }} --years ${{ inputs.years }} --amount ${{ inputs.amount }} --cost ${{ inputs.cost }}
       - uses: actions/upload-artifact@v4
         with:
           name: backtest-results
