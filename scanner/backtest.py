@@ -1,12 +1,15 @@
-"""Backtest of the 'Weekly shares selection' indicator on Nifty 500 (weekly candles), reported separately for
-Nifty 50, Nifty 100, Nifty 200 and Nifty 500, with a comparison table. Every signal = a buy of a fixed rupee amount.
-Usage: python scanner/backtest.py --years 2 --amount 100000 --cost 0
-Writes backtest_out/ (comparison.csv, trades.csv, portfolio_timeline.csv, monthly.csv, summary.txt, report.html)."""
-import argparse, io, os
+"""Backtest of the 'CWA 2 Sigma Pro - Weekly Scanner' rules on Nifty 500 shares (weekly candles).
+Every signal = a buy of a fixed rupee amount. Reports: Nifty 50, 100, 200, 500, Midcap 150 + Smallcap 250 (the 400 shares outside Nifty 100),
+Midcap 150 and Smallcap 250 separately; a comparison; a limited-money test; and NEW rules versus the OLD rules.
+Usage: python scanner/backtest.py --years 2 --amount 100000 --cost 0"""
+import argparse, io, os, re
 import numpy as np, pandas as pd, requests
 
 BASE = "https://nsearchives.nseindia.com/content/indices/"
-FILES = {"Nifty 50": "ind_nifty50list.csv", "Nifty 100": "ind_nifty100list.csv", "Nifty 200": "ind_nifty200list.csv", "Nifty 500": "ind_nifty500list.csv"}
+FILES = {"Nifty 50": "ind_nifty50list.csv", "Nifty 100": "ind_nifty100list.csv", "Nifty 200": "ind_nifty200list.csv", "Nifty 500": "ind_nifty500list.csv",
+         "Midcap 150": "ind_niftymidcap150list.csv", "Smallcap 250": "ind_niftysmallcap250list.csv"}
+BIG = "Midcap 150 + Smallcap 250 (400)"
+slug = lambda k: re.sub(r"[^a-z0-9]+", "", k.lower())
 
 
 def get_list(fn):
@@ -22,9 +25,12 @@ def get_list(fn):
 def universe():
     dfs = {k: get_list(f) for k, f in FILES.items()}
     if dfs["Nifty 500"] is None: raise SystemExit("Could not get the Nifty 500 list from NSE")
-    for k, d in dfs.items():
-        if d is None: print("WARNING: no list for", k)
-    return dict(zip(dfs["Nifty 500"]["Symbol"], dfs["Nifty 500"]["Company Name"])), {k: set(d["Symbol"]) for k, d in dfs.items() if d is not None}
+    sets = {k: set(d["Symbol"]) for k, d in dfs.items() if d is not None}
+    if "Midcap 150" in sets and "Smallcap 250" in sets: sets[BIG] = sets["Midcap 150"] | sets["Smallcap 250"]
+    elif "Nifty 100" in sets: sets[BIG] = sets["Nifty 500"] - sets["Nifty 100"]
+    sets = {k: sets[k] for k in ["Nifty 50", "Nifty 100", "Nifty 200", "Nifty 500", BIG, "Midcap 150", "Smallcap 250"] if k in sets}
+    print("Shares per group:", {k: len(v) for k, v in sets.items()})
+    return dict(zip(dfs["Nifty 500"]["Symbol"], dfs["Nifty 500"]["Company Name"])), sets
 
 
 def load(tickers, period):
@@ -48,7 +54,7 @@ def weekly(d):
     return w
 
 
-def run_stock(w, start, a):
+def run_stock(w, start, a, mk=None):
     c = w.c
     up = (c.rolling(a.bb).mean() + a.mult * c.rolling(a.bb).std(ddof=0)).values
     ema = c.ewm(span=a.ema, adjust=False).mean().values
@@ -58,24 +64,28 @@ def run_stock(w, start, a):
     for i in range(len(cv)):
         if idx[i] < start or np.isnan(up[i]) or np.isnan(ema[i]) or np.isnan(atr[i]): continue
         if not inT:
-            if cv[i] > up[i]:   # BUY: weekly close above the upper Bollinger band
+            fresh = (not a.fresh) or (i > 0 and cv[i - 1] <= up[i - 1])                     # first close above the band
+            trend = (not a.trend) or (cv[i] > ema[i] and i >= 4 and ema[i] > ema[i - 4])     # above a rising 100 EMA
+            okm = (not a.mkt) or (mk is not None and bool(mk[i]))                           # market (Nifty 500) above its 50-week EMA
+            if cv[i] > up[i] and fresh and trend and okm:   # BUY
                 inT, entry, ei, hi = True, cv[i], i, cv[i]; trail = cv[i] - a.atrmult * atr[i]
             continue
         hi = max(hi, cv[i]); trail = max(trail, hi - a.atrmult * atr[i])
-        stops = {"20% initial stop": entry * (1 - a.sl / 100), "100 EMA": ema[i], "ATR trailing stop": trail}
+        stops = {f"{a.sl:g}% initial stop": entry * (1 - a.sl / 100), "100 EMA": ema[i], "ATR trailing stop": trail}
         if cv[i] < max(stops.values()):   # EXIT: weekly close below the active stop
             trades.append((idx[ei], entry, idx[i], cv[i], max(stops, key=stops.get))); inT = False
     if inT: trades.append((idx[ei], entry, idx[-1], cv[-1], "OPEN"))
     return trades
 
 
-def backtest(data, names, a):
+def backtest(data, names, a, mkt=None):
     start = pd.Timestamp.today().normalize() - pd.DateOffset(years=a.years); rows = []
     for t, d in data.items():
         w = weekly(d)
         if len(w) < a.ema + a.bb: continue
+        mk = mkt.reindex(w.index, method="ffill").fillna(False).values if (a.mkt and mkt is not None) else None
         sym = t[:-3] if t.endswith(".NS") else t
-        for ed, ep, xd, xp, why in run_stock(w, start, a):
+        for ed, ep, xd, xp, why in run_stock(w, start, a, mk):
             pct = (xp / ep - 1) * 100 - a.cost
             rows.append(dict(symbol=sym, name=names.get(sym, ""), entry_date=ed.date(), entry_price=round(ep, 2), exit_date=xd.date(), exit_price=round(xp, 2),
                              exit_reason=why, status="OPEN" if why == "OPEN" else "CLOSED", return_pct=round(pct, 2),
@@ -103,7 +113,7 @@ def metrics(t, a):
 
 def summarize(t, a, label):
     m = metrics(t, a)
-    if not m: return f"{label}: no trades"
+    if not m: return f"=== {label.upper()} === no trades"
     cl, op, win, los, mx, pk, tl = m["cl"], m["op"], m["win"], m["los"], m["mx"], m["pk"], m["tl"]
     L = [f"=== {label.upper()} === last {a.years} years, today's list, weekly candles, Rs {a.amount:,.0f} per trade, round-trip cost {a.cost}%",
          f"MONEY NEEDED: at most {mx} positions were open at the same time (week of {pk.week}), so about Rs {mx * a.amount:,.0f} was invested at the peak. On average {m['avg_open']:.1f} positions (Rs {m['avg_open'] * a.amount:,.0f}) were open.",
@@ -133,6 +143,22 @@ def compare(groups, a):
     return pd.DataFrame(rows)
 
 
+def versus(gn, go, an, ao):
+    """NEW rules (your updated script) against OLD rules, group by group."""
+    cols = {}
+    for k in gn:
+        col = {}
+        for lab, g, a in (("NEW", gn[k], an), ("OLD", go[k], ao)):
+            m = metrics(g, a)
+            col.update({f"Signals ({lab})": len(g), f"Win rate % ({lab})": "-" if not m else f"{len(m['win']) / max(len(m['cl']), 1) * 100:.1f}",
+                        f"Profit factor ({lab})": "-" if not m else f"{m['pf']:.2f}", f"Total profit/loss Rs ({lab})": "-" if not m else f"{m['total']:,.0f}",
+                        f"Money needed at peak Rs ({lab})": "-" if not m else f"{m['mx'] * a.amount:,.0f}",
+                        f"Return on peak money % ({lab})": "-" if not m else f"{m['total'] / max(m['mx'] * a.amount, 1) * 100:.1f}"})
+        cols[k] = col
+    df = pd.DataFrame(cols); order = [f"{n} ({l})" for n in ["Signals", "Win rate %", "Profit factor", "Total profit/loss Rs", "Money needed at peak Rs", "Return on peak money %"] for l in ("NEW", "OLD")]
+    return df.reindex(order)
+
+
 def limited(g, a, m):
     """Limited money: take signals in date order, but hold at most m positions at once. A signal is skipped when your money is fully used."""
     taken, active = [], []
@@ -147,20 +173,29 @@ def main():
     p.add_argument("--years", type=float, default=2); p.add_argument("--amount", type=float, default=100000); p.add_argument("--cost", type=float, default=0.0)
     p.add_argument("--positions", default="5,10,20,30", help="limited-money tests: maximum positions held at once")
     p.add_argument("--bb", type=int, default=50); p.add_argument("--mult", type=float, default=2.0); p.add_argument("--ema", type=int, default=100)
-    p.add_argument("--atr", type=int, default=14); p.add_argument("--atrmult", type=float, default=1.8); p.add_argument("--sl", type=float, default=20.0)
-    a = p.parse_args(); names, sets = universe()
-    data = load([s + ".NS" for s in names], f"{int(a.years) + 6}y")
-    t = backtest(data, names, a)
+    p.add_argument("--atr", type=int, default=14); p.add_argument("--atrmult", type=float, default=2.2); p.add_argument("--sl", type=float, default=15.0)
+    a = p.parse_args(); a.fresh = a.trend = a.mkt = True            # NEW rules = your updated script
+    ao = argparse.Namespace(**{**vars(a), "atrmult": 1.8, "sl": 20.0, "fresh": False, "trend": False, "mkt": False})   # OLD rules
+    names, sets = universe(); per = f"{int(a.years) + 6}y"
+    data = load([s + ".NS" for s in names], per)
+    bm, bmn = load(["^CRSLDX"], per).get("^CRSLDX"), "Nifty 500 index"
+    if bm is None or len(weekly(bm)) < 60: bm, bmn = load(["^NSEI"], per).get("^NSEI"), "Nifty 50 index (Nifty 500 data was not available)"
+    mkt = None
+    if bm is not None: w_ = weekly(bm); mkt = w_.c > w_.c.ewm(span=50, adjust=False).mean()
+    else: a.mkt = False; bmn = "NOT USED (no index data)"
+    t, to = backtest(data, names, a, mkt), backtest(data, names, ao)
     if t.empty: print("No trades found"); return
-    groups = {k: t[t.symbol.isin(s)].reset_index(drop=True) for k, s in sets.items()}
-    for k, s in sets.items(): t["in_" + k.lower().replace(" ", "")] = t.symbol.isin(s)
+    sp = lambda x: {k: x[x.symbol.isin(s)].reset_index(drop=True) if not x.empty else x for k, s in sets.items()}
+    groups, groups_o = sp(t), sp(to)
+    for k, s in sets.items(): t["in_" + slug(k)] = t.symbol.isin(s)
     os.makedirs("backtest_out", exist_ok=True)
     res = {k: metrics(g, a) for k, g in groups.items() if not g.empty}
     ret = lambda m: m["total"] / max(m["mx"] * a.amount, 1) * 100
-    kb = lambda f: max(res, key=lambda k: f(res[k]))
-    V = [f"Highest total profit: {kb(lambda m: m['total'])} (Rs {res[kb(lambda m: m['total'])]['total']:,.0f})",
+    kb = lambda f: max(res, key=lambda k: f(res[k])); pfv = lambda m: 0 if np.isnan(m["pf"]) else m["pf"]
+    V = [f"Rules tested: NEW (your updated script). Market filter benchmark: {bmn}.",
+         f"Highest total profit: {kb(lambda m: m['total'])} (Rs {res[kb(lambda m: m['total'])]['total']:,.0f})",
          f"Best return on the money invested: {kb(ret)} ({ret(res[kb(ret)]):.1f}% on the peak money)",
-         f"Best profit factor: {kb(lambda m: 0 if np.isnan(m['pf']) else m['pf'])} ({res[kb(lambda m: 0 if np.isnan(m['pf']) else m['pf'])]['pf']:.2f})",
+         f"Best profit factor: {kb(pfv)} ({res[kb(pfv)]['pf']:.2f})",
          f"Least money needed: {min(res, key=lambda k: res[k]['mx'])} (Rs {min(m['mx'] for m in res.values()) * a.amount:,.0f} at the peak)"]
     lim = {}
     for m_ in [int(x) for x in a.positions.split(",")]:
@@ -170,19 +205,20 @@ def main():
             x = limited(g, a, m_); tot = x.profit_inr.sum()
             row[k] = f"Rs {tot:,.0f} ({tot / (m_ * a.amount) * 100:.1f}%), {len(x)} trades"
         lim[f"Rs {m_ * a.amount:,.0f} ({m_} positions)"] = row
-    lim_df = pd.DataFrame(lim).T; cmp_ = compare(groups, a)
+    lim_df = pd.DataFrame(lim).T; cmp_ = compare(groups, a); vs = versus(groups, groups_o, a, ao)
     sep = {k: summarize(g, a, f"Result if you trade only {k}") for k, g in groups.items()}
     txt = "\n".join(["=== QUICK ANSWER (this test period only, not a promise for the future) ===", *V, "",
-                     "=== IF YOU HAVE LESS MONEY: same rules, but you can hold only a fixed number of positions at once (profit, and % return on the money set aside) ===", lim_df.to_string(), "",
-                     "=== COMPARISON OF ALL FOUR (you take every signal) ===", cmp_.to_string(), "", *["\n\n".join(sep.values())]])
+                     "=== NEW RULES (your updated script) VERSUS OLD RULES, group by group ===", vs.to_string(), "",
+                     "=== IF YOU HAVE LESS MONEY: you can hold only a fixed number of positions at once (profit, and % return on the money set aside) ===", lim_df.to_string(), "",
+                     "=== COMPARISON OF ALL GROUPS, NEW RULES (you take every signal) ===", cmp_.to_string(), "", "\n\n".join(sep.values())])
     print(txt); open("backtest_out/summary.txt", "w", encoding="utf-8").write(txt)
-    cmp_.to_csv("backtest_out/comparison.csv"); lim_df.to_csv("backtest_out/limited_money.csv"); t.to_csv("backtest_out/trades_all.csv", index=False)
-    for k, g in groups.items(): g.to_csv("backtest_out/trades_" + k.lower().replace(" ", "") + ".csv", index=False)
-    tls = [timeline(g, a).set_index("week").add_suffix("_" + k.lower().replace(" ", "")) for k, g in groups.items() if not g.empty]
+    cmp_.to_csv("backtest_out/comparison.csv"); lim_df.to_csv("backtest_out/limited_money.csv"); vs.to_csv("backtest_out/new_vs_old.csv"); t.to_csv("backtest_out/trades_all.csv", index=False)
+    for k, g in groups.items(): g.to_csv("backtest_out/trades_" + slug(k) + ".csv", index=False)
+    tls = [timeline(g, a).set_index("week").add_suffix("_" + slug(k)) for k, g in groups.items() if not g.empty]
     tl_all = pd.concat(tls, axis=1).fillna(0).reset_index(); tl_all.to_csv("backtest_out/portfolio_timeline.csv", index=False)
     html = ("<meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><style>body{font:14px system-ui;margin:16px}table{border-collapse:collapse}"
             "td,th{border:1px solid #ccc;padding:4px 8px;text-align:right}pre{white-space:pre-wrap}div{overflow-x:auto}</style><h2>Backtest report</h2><h3>Quick answer</h3><pre>" + "\n".join(V)
-            + "</pre><h3>If you have less money</h3><div>" + lim_df.to_html() + "</div><h3>Comparison of all four</h3><div>" + cmp_.to_html() + "</div>")
+            + "</pre><h3>New rules versus old rules</h3><div>" + vs.to_html() + "</div><h3>If you have less money</h3><div>" + lim_df.to_html() + "</div><h3>Comparison of all groups (new rules)</h3><div>" + cmp_.to_html() + "</div>")
     for k, g in groups.items():
         if g.empty: continue
         html += f"<hr><h2>Separate result: only {k}</h2><pre>{sep[k]}</pre><h4>Profit by exit month (Rs)</h4><div>" + \
